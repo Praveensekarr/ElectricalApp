@@ -5,6 +5,8 @@ import { fmt, formatInvoiceDate, newRequestId } from './utils/format';
 import AdminLoginModal from './components/AdminLoginModal';
 import ProductEditModal from './components/ProductEditModal';
 import AdminOrdersPanel from './components/AdminOrdersPanel';
+import BalajiLogo from './components/BalajiLogo';
+import { FullScreenLoader, ProductGridSkeleton, TopProgressBar } from './components/StoreLoader';
 import {
   Search,
   ShoppingCart,
@@ -86,51 +88,6 @@ const ELECTRICIAN_SERVICES = [
   }
 ];
 
-// --- CUSTOM SVG BE HOUSE MONOGRAM LOGO ---
-const BalajiLogo = ({ size = 'md' }) => {
-  const dimensions = size === 'lg' ? 'w-14 h-14' : 'w-12 h-12';
-  return (
-    <div className={`${dimensions} flex-shrink-0 bg-red-50 rounded-2xl p-1.5 border border-red-100 flex items-center justify-center shadow-2xs group-hover:scale-105 transition-transform`}>
-      <svg viewBox="0 0 100 100" className="w-full h-full" fill="none" xmlns="http://www.w3.org/2000/svg">
-        <path
-          d="M16 52 L50 20 L84 52"
-          stroke="#dc2626"
-          strokeWidth="7"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M68 28 L68 18 L77 18 L77 36"
-          stroke="#dc2626"
-          strokeWidth="6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M26 48 L26 84 L74 84 L74 48"
-          stroke="#dc2626"
-          strokeWidth="7"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-        <line x1="14" y1="92" x2="86" y2="92" stroke="#dc2626" strokeWidth="6" strokeLinecap="round" />
-        <text
-          x="50%"
-          y="74%"
-          textAnchor="middle"
-          fontFamily="Plus Jakarta Sans, sans-serif"
-          fontWeight="900"
-          fontSize="32"
-          fill="#dc2626"
-          letterSpacing="-1"
-        >
-          BE
-        </text>
-      </svg>
-    </div>
-  );
-};
-
 // Fluid full-width container class for all screen sizes (Mobile, Laptop, Full HD & 4K TV)
 const CONTAINER_CLASS = 'w-full px-4 sm:px-6';
 
@@ -160,8 +117,10 @@ export default function App() {
   // --- PERSISTENT REACT STATES ---
   const [products, setProducts] = useState([]);
   const [catalogLoading, setCatalogLoading] = useState(true);
+  const [initialBooting, setInitialBooting] = useState(true);
   const [catalogError, setCatalogError] = useState('');
   const [catalogReload, setCatalogReload] = useState(0);
+  const hasLoadedCatalogRef = useRef(false);
   const [categoryNames, setCategoryNames] = useState([]);
   const [brandNames, setBrandNames] = useState([]);
 
@@ -305,6 +264,7 @@ export default function App() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const delay = hasLoadedCatalogRef.current ? 250 : 0;
     const timer = setTimeout(async () => {
       setCatalogLoading(true);
       setCatalogError('');
@@ -325,9 +285,13 @@ export default function App() {
         if (controller.signal.aborted) return;
         setCatalogError(describeError(err));
       } finally {
-        if (!controller.signal.aborted) setCatalogLoading(false);
+        if (!controller.signal.aborted) {
+          hasLoadedCatalogRef.current = true;
+          setCatalogLoading(false);
+          setInitialBooting(false);
+        }
       }
-    }, 250);
+    }, delay);
     return () => {
       clearTimeout(timer);
       controller.abort();
@@ -848,6 +812,9 @@ export default function App() {
         }
       `}</style>
 
+      <TopProgressBar active={catalogLoading || placing || bookingLoading || quoteLoading || adminLoading} />
+      {initialBooting && <FullScreenLoader />}
+
       {/* ================= TOP ANNOUNCEMENT & LOCATION BAR ================= */}
       <div className="w-full bg-slate-950 text-slate-300 text-xs py-2 border-b border-slate-800 print:hidden">
         <div className={`${CONTAINER_CLASS} flex flex-wrap items-center justify-between gap-3`}>
@@ -1347,10 +1314,7 @@ export default function App() {
                 </button>
               </div>
             ) : catalogLoading && filteredProducts.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
-                <RefreshCw className="w-8 h-8 text-slate-300 mx-auto animate-spin" />
-                <p className="text-xs font-bold text-slate-500">Loading products…</p>
-              </div>
+              <ProductGridSkeleton count={12} />
             ) : filteredProducts.length === 0 ? (
               <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-3">
                 <Package className="w-12 h-12 text-slate-300 mx-auto" />
@@ -1373,7 +1337,7 @@ export default function App() {
                 </button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-5">
+              <div className={`grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-5 transition-opacity duration-200 ${catalogLoading ? 'opacity-60' : ''}`}>
                 {filteredProducts.map((item) => {
                   const displayPrice = item.price;
                   const discountPct = Math.round(

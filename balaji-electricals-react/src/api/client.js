@@ -6,7 +6,7 @@
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8080').replace(/\/+$/, '');
 
 const TOKEN_KEY = 'balaji_admin_token';
-const REQUEST_TIMEOUT_MS = 15000;
+const REQUEST_TIMEOUT_MS = 65000; // allow Render free-tier cold starts (~50s) to complete
 
 export const AUTH_EXPIRED_EVENT = 'balaji:auth-expired';
 
