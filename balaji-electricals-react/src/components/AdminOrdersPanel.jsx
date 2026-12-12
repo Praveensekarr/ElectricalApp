@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, ChevronRight } from 'lucide-react';
-import { adminListOrders, adminGetOrder, adminUpdateOrder, describeError } from '../api';
+import { RefreshCw, ChevronRight, MessageSquare, Download, Clock } from 'lucide-react';
+import { adminListOrders, adminGetOrder, adminUpdateOrder, adminResendWhatsApp, getInvoicePdfUrl, describeError } from '../api';
 import { fmt, formatInvoiceDate, formatDateTime } from '../utils/format';
 
 const STATUS_STYLES = {
@@ -8,6 +8,13 @@ const STATUS_STYLES = {
   CONFIRMED: 'bg-sky-50 text-sky-800',
   DELIVERED: 'bg-emerald-50 text-emerald-700',
   CANCELLED: 'bg-rose-50 text-rose-700'
+};
+
+const WA_STYLES = {
+  SENT: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  FAILED: 'bg-rose-50 text-rose-700 border-rose-200',
+  PENDING: 'bg-amber-50 text-amber-700 border-amber-200',
+  OPTED_OUT: 'bg-slate-100 text-slate-500 border-slate-200'
 };
 
 const FILTERS = ['', 'PLACED', 'CONFIRMED', 'DELIVERED', 'CANCELLED'];
@@ -72,6 +79,32 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
       if (expandedId === order.id) setDetail(await adminGetOrder(order.id));
       // confirming deducts stock and cancelling a confirmed order returns it
       if (body.status === 'CONFIRMED' || body.status === 'CANCELLED') onInventoryChanged();
+    } catch (err) {
+      if (err.status !== 401) addToast(describeError(err), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmOrder = (order) => {
+    const defaultEta = order.estimatedDeliveryTime || 'Today by 5:00 PM (IST)';
+    const eta = window.prompt(`Confirm order ${order.invoiceNumber}\n\nEstimated Delivery / Ready Time:`, defaultEta);
+    if (eta === null) return;
+
+    applyUpdate(
+      order,
+      { status: 'CONFIRMED', estimatedDeliveryTime: eta.trim() },
+      `Order ${order.invoiceNumber} confirmed — stock deducted & WhatsApp invoice dispatched`
+    );
+  };
+
+  const handleResendWhatsApp = async (orderId) => {
+    setBusyId(orderId);
+    try {
+      await adminResendWhatsApp(orderId);
+      addToast('WhatsApp notification queued for dispatch!', 'success');
+      await load();
+      if (expandedId === orderId) setDetail(await adminGetOrder(orderId));
     } catch (err) {
       if (err.status !== 401) addToast(describeError(err), 'error');
     } finally {
@@ -189,7 +222,7 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                       {order.status === 'PLACED' && (
                         <button
                           disabled={busy}
-                          onClick={() => applyUpdate(order, { status: 'CONFIRMED' }, `Order ${order.invoiceNumber} confirmed — stock deducted`)}
+                          onClick={() => handleConfirmOrder(order)}
                           className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white rounded font-bold text-[10px]"
                         >
                           Confirm
@@ -198,7 +231,7 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                       {order.status === 'CONFIRMED' && (
                         <button
                           disabled={busy}
-                          onClick={() => applyUpdate(order, { status: 'DELIVERED' }, `Order ${order.invoiceNumber} delivered`)}
+                          onClick={() => applyUpdate(order, { status: 'DELIVERED' }, `Order ${order.invoiceNumber} delivered — WhatsApp update dispatched`)}
                           className="px-2 py-1 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded font-bold text-[10px]"
                         >
                           Delivered
@@ -243,6 +276,38 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                               <div><strong>Address:</strong> {detail.buyer.address}</div>
                               <div><strong>Buyer GSTIN:</strong> <span className="font-mono">{detail.buyer.gstin || 'Unregistered'}</span></div>
                               <div><strong>Fulfilment:</strong> {detail.fulfillment || '—'}</div>
+                              {detail.estimatedDeliveryTime && (
+                                <div className="text-amber-700 font-semibold flex items-center gap-1">
+                                  <Clock className="w-3 h-3" />
+                                  <span>ETA: {detail.estimatedDeliveryTime}</span>
+                                </div>
+                              )}
+                              <div className="flex items-center gap-2 pt-1">
+                                <span className="font-bold">WhatsApp:</span>
+                                <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold border ${WA_STYLES[detail.whatsappStatus] || WA_STYLES.PENDING}`}>
+                                  {detail.whatsappStatus || 'PENDING'}
+                                </span>
+                              </div>
+                              <div className="pt-2 flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleResendWhatsApp(detail.id)}
+                                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-[10px] flex items-center gap-1 shadow-xs"
+                                >
+                                  <MessageSquare className="w-3 h-3" />
+                                  Resend WhatsApp Invoice
+                                </button>
+                                <a
+                                  href={getInvoicePdfUrl(detail.id)}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white font-bold text-[10px] flex items-center gap-1 shadow-xs"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  Download PDF
+                                </a>
+                              </div>
                               <div className="pt-1 font-mono text-slate-600">
                                 Taxable ₹{fmt(detail.pricing.taxableValue)} •{' '}
                                 {Number(detail.pricing.igst) > 0
