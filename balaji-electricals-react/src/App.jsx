@@ -49,6 +49,8 @@ import {
 
 
 
+const STORE_WHATSAPP_NUMBER = import.meta.env.VITE_WHATSAPP_NUMBER || '919442190934';
+
 const ELECTRICIAN_SERVICES = [
   {
     id: 'srv-1',
@@ -215,12 +217,16 @@ export default function App() {
     phone: '',
     address: '',
     gstin: '',
-    fulfillment: 'Same-Day Site Delivery (Kalangani / Namakkal)'
+    fulfillment: 'Same-Day Site Delivery (Kalangani / Namakkal)',
+    whatsappOptIn: true,
+    whatsappPhone: ''
   });
 
   // --- ELECTRICIAN BOOKING STATE ---
   const [selectedService, setSelectedService] = useState(ELECTRICIAN_SERVICES[0]);
   const [serviceUnits, setServiceUnits] = useState(1);
+  const [bookingLoading, setBookingLoading] = useState(false);
+  const [bookingConfirmed, setBookingConfirmed] = useState(null);
   const [bookingForm, setBookingForm] = useState({
     name: '',
     phone: '',
@@ -589,25 +595,43 @@ export default function App() {
     );
   };
 
-  const handleElectricianBooking = (e) => {
+  const handleElectricianBooking = async (e) => {
     e.preventDefault();
-    const estTotal =
-      selectedService.rate > 0
-        ? `₹${selectedService.rate * serviceUnits}`
-        : 'Free On-Site Measurement';
-    let msg = `*ELECTRICIAN DISPATCH REQUEST - BALAJI ELECTRICALS*\n`;
-    msg += `Service: *${selectedService.title}*\n`;
-    msg += `Units / Points: ${serviceUnits} (${estTotal})\n`;
-    msg += `Customer: ${bookingForm.name} (${bookingForm.phone})\n`;
-    msg += `Location: ${bookingForm.address}\n`;
-    msg += `Preferred Slot: ${bookingForm.date} | ${bookingForm.slot}\n`;
-    if (bookingForm.notes) msg += `Note: ${bookingForm.notes}\n`;
+    setBookingLoading(true);
+    try {
+      const res = await api.createBooking({
+        customerName: bookingForm.name,
+        customerPhone: bookingForm.phone,
+        customerAddress: bookingForm.address,
+        serviceId: selectedService.id,
+        serviceTitle: selectedService.title,
+        preferredTime: `${bookingForm.date} (${bookingForm.slot})`,
+        notes: bookingForm.notes || null
+      });
+      setBookingConfirmed(res);
+      addToast(`Booking ${res.bookingRef} registered! Automated WhatsApp dispatched.`);
+    } catch (err) {
+      // Fallback: direct WhatsApp link
+      const estTotal =
+        selectedService.rate > 0
+          ? `₹${selectedService.rate * serviceUnits}`
+          : 'Free On-Site Measurement';
+      let msg = `*ELECTRICIAN DISPATCH REQUEST - BALAJI ELECTRICALS*\n`;
+      msg += `Service: *${selectedService.title}*\n`;
+      msg += `Units / Points: ${serviceUnits} (${estTotal})\n`;
+      msg += `Customer: ${bookingForm.name} (${bookingForm.phone})\n`;
+      msg += `Location: ${bookingForm.address}\n`;
+      msg += `Preferred Slot: ${bookingForm.date} | ${bookingForm.slot}\n`;
+      if (bookingForm.notes) msg += `Note: ${bookingForm.notes}\n`;
 
-    addToast('Opening WhatsApp to confirm technician dispatch!');
-    window.open(
-      `https://wa.me/919442190934?text=${encodeURIComponent(msg)}`,
-      '_blank'
-    );
+      addToast('Opening WhatsApp to confirm technician dispatch!');
+      window.open(
+        `https://wa.me/919442190934?text=${encodeURIComponent(msg)}`,
+        '_blank'
+      );
+    } finally {
+      setBookingLoading(false);
+    }
   };
 
   // --- CHECKOUT: save the order (the server prices it, numbers the invoice and checks stock) ---
@@ -633,13 +657,15 @@ export default function App() {
         items: cart.map((item) => ({ productId: item.id, qty: item.qty })),
         couponCode: appliedCoupon || null,
         fulfillment: buyerDetails.fulfillment,
-        clientRequestId: requestIdRef.current
+        clientRequestId: requestIdRef.current,
+        whatsappOptIn: buyerDetails.whatsappOptIn,
+        whatsappPhone: buyerDetails.whatsappPhone ? buyerDetails.whatsappPhone.trim() : null
       });
       setPlacedOrder(order);
       setCart([]);
       setAppliedCoupon('');
       setCouponInput('');
-      addToast(`Invoice ${order.invoiceNumber} generated`);
+      addToast(`Invoice ${order.invoiceNumber} generated — WhatsApp notification dispatched!`);
     } catch (err) {
       setPlaceError(describeError(err));
     } finally {
@@ -1679,13 +1705,49 @@ export default function App() {
                       </span>
                     </div>
 
-                    <button
-                      type="submit"
-                      className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-xs flex items-center justify-center gap-2 shadow-md transition"
-                    >
-                      <MessageCircle className="w-4 h-4" />
-                      <span>Book Electrician via WhatsApp</span>
-                    </button>
+                    {bookingConfirmed ? (
+                      <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 space-y-3 text-xs animate-in fade-in">
+                        <div className="flex items-center gap-2 text-emerald-900 font-bold">
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+                          <span>Service Booking Confirmed!</span>
+                        </div>
+                        <div className="bg-white p-3 rounded-lg border border-emerald-100 space-y-1 text-slate-700">
+                          <div><strong>Booking Reference:</strong> <span className="font-mono font-bold text-red-600">{bookingConfirmed.bookingRef}</span></div>
+                          <div><strong>Service:</strong> {bookingConfirmed.serviceTitle}</div>
+                          <div><strong>Time Slot:</strong> {bookingConfirmed.preferredTime}</div>
+                          <div><strong>Site Address:</strong> {bookingConfirmed.customerAddress}</div>
+                        </div>
+                        <p className="text-[11px] text-emerald-800">
+                          Automated WhatsApp confirmation has been dispatched to <strong>+91 {bookingConfirmed.customerPhone}</strong>. Our Kalangani technician desk will call before arriving.
+                        </p>
+                        <a
+                          href={`https://wa.me/${STORE_WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                            `Hello Balaji Electricals, I registered Electrician Service Booking #${bookingConfirmed.bookingRef}.\nCustomer: ${bookingConfirmed.customerName} (${bookingConfirmed.customerPhone})\nService: ${bookingConfirmed.serviceTitle}\nSlot: ${bookingConfirmed.preferredTime}\nSite: ${bookingConfirmed.customerAddress}\nPlease confirm technician dispatch!`
+                          )}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-2 shadow"
+                        >
+                          <MessageCircle className="w-4 h-4" /> Connect with Technician Desk on WhatsApp
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => setBookingConfirmed(null)}
+                          className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-bold text-xs"
+                        >
+                          Book Another Service
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="submit"
+                        disabled={bookingLoading}
+                        className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-extrabold text-xs flex items-center justify-center gap-2 shadow-md transition"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        <span>{bookingLoading ? 'Registering Booking…' : 'Register Service & Dispatch WhatsApp'}</span>
+                      </button>
+                    )}
                   </form>
                 </div>
               </div>
@@ -2659,6 +2721,33 @@ export default function App() {
                 }
                 className="sm:col-span-3 py-2 px-3 border border-slate-300 rounded-xl disabled:bg-slate-100"
               />
+              {!placedOrder && (
+                <div className="sm:col-span-3 bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer font-medium text-emerald-900">
+                    <input
+                      type="checkbox"
+                      checked={buyerDetails.whatsappOptIn}
+                      onChange={(e) =>
+                        setBuyerDetails({ ...buyerDetails, whatsappOptIn: e.target.checked })
+                      }
+                      className="w-4 h-4 text-emerald-600 rounded focus:ring-emerald-500"
+                    />
+                    <MessageCircle className="w-4 h-4 text-emerald-600" />
+                    <span>Send Order Acknowledgment &amp; PDF Invoice via WhatsApp</span>
+                  </label>
+                  {buyerDetails.whatsappOptIn && (
+                    <input
+                      type="tel"
+                      placeholder="Alternate WhatsApp No (Optional)"
+                      value={buyerDetails.whatsappPhone}
+                      onChange={(e) =>
+                        setBuyerDetails({ ...buyerDetails, whatsappPhone: e.target.value })
+                      }
+                      className="py-1 px-2.5 border border-emerald-300 rounded-lg text-[11px] bg-white focus:outline-emerald-600"
+                    />
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Printable Official GST Invoice Area */}
@@ -2805,6 +2894,28 @@ export default function App() {
               </p>
             )}
 
+            {placedOrder && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs print:hidden">
+                <div className="flex items-center gap-2 text-emerald-900 font-semibold">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                  <span>
+                    Order #{placedOrder.invoiceNumber} recorded!{' '}
+                    {placedOrder.whatsappOptIn
+                      ? `Automated WhatsApp updates & GST invoice dispatched to +91 ${placedOrder.whatsappPhone || placedOrder.buyer.phone}.`
+                      : 'WhatsApp updates opted out.'}
+                  </span>
+                </div>
+                <a
+                  href={api.getInvoicePdfUrl(placedOrder.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs"
+                >
+                  <FileText className="w-3.5 h-3.5" /> Download PDF Invoice
+                </a>
+              </div>
+            )}
+
             {/* Modal Actions */}
             <div className="flex flex-wrap gap-2.5 justify-end print:hidden">
               {!placedOrder && (
@@ -2816,18 +2927,43 @@ export default function App() {
                   {placing ? 'Generating…' : 'Generate Official Invoice'}
                 </button>
               )}
+              {placedOrder && (
+                <a
+                  href={api.getInvoicePdfUrl(placedOrder.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow"
+                >
+                  <FileText className="w-4 h-4" /> Download Official GST PDF
+                </a>
+              )}
               <button
                 onClick={() => window.print()}
                 className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center gap-1.5"
               >
                 <Printer className="w-4 h-4" /> Print / Save PDF Invoice
               </button>
-              <button
-                onClick={sendWhatsAppOrder}
-                className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5"
-              >
-                <MessageCircle className="w-4 h-4" /> Confirm Order on WhatsApp
-              </button>
+              {placedOrder ? (
+                <a
+                  href={`https://wa.me/${STORE_WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                    `Hello Balaji Electricals, I have placed Order #${placedOrder.invoiceNumber} for ₹${fmt(
+                      placedOrder.pricing.grandTotal
+                    )}.\nCustomer: ${placedOrder.buyer.name} (${placedOrder.buyer.phone})\nPlease confirm my order and send my official GST tax invoice PDF here!`
+                  )}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow"
+                >
+                  <MessageCircle className="w-4 h-4" /> Connect on WhatsApp (Get Updates &amp; Invoice)
+                </a>
+              ) : (
+                <button
+                  onClick={sendWhatsAppOrder}
+                  className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5"
+                >
+                  <MessageCircle className="w-4 h-4" /> Confirm Order on WhatsApp
+                </button>
+              )}
             </div>
           </div>
         </div>

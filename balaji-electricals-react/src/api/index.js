@@ -20,8 +20,17 @@ export const quoteCart = ({ items, couponCode, buyerGstin }, signal) =>
     signal
   });
 
-/** payload: { customer: {name, phone, address, gstin}, items, couponCode, fulfillment, clientRequestId } */
+/** payload: { customer: {name, phone, address, gstin}, items, couponCode, fulfillment, clientRequestId, whatsappOptIn, whatsappPhone } */
 export const placeOrder = (payload) => request('/api/orders', { method: 'POST', body: payload });
+
+/** PDF invoice download URL */
+export const getInvoicePdfUrl = (id) => `${API_BASE_URL}/api/orders/${encodeURIComponent(id)}/invoice-pdf`;
+
+/** Electrician Booking */
+export const createBooking = (payload) => request('/api/bookings', { method: 'POST', body: payload });
+export const adminListBookings = (params, signal) => request('/api/admin/bookings', { params, auth: true, signal });
+export const adminUpdateBooking = (id, status) =>
+  request(`/api/admin/bookings/${id}`, { method: 'PATCH', body: { status }, auth: true });
 
 // ------------------------------------------------------------------ auth
 export async function login(username, password) {
@@ -45,9 +54,12 @@ export const adminDeactivateProduct = (id) =>
 
 export const adminListOrders = (params, signal) => request('/api/admin/orders', { params, auth: true, signal });
 export const adminGetOrder = (id) => request(`/api/admin/orders/${id}`, { auth: true });
-/** body: { status?, paymentStatus? } */
+/** body: { status?, paymentStatus?, estimatedDeliveryTime? } */
 export const adminUpdateOrder = (id, body) =>
   request(`/api/admin/orders/${id}`, { method: 'PATCH', body, auth: true });
+
+export const adminResendWhatsApp = (id) =>
+  request(`/api/admin/orders/${id}/resend-whatsapp`, { method: 'POST', auth: true });
 
 // PUT /api/admin/products/{id} REPLACES all catalogue details, so an edit must send the whole product.
 // Stock is not part of it: the server ignores it on update and changes it only through the stock endpoint.
