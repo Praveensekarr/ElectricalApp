@@ -50,10 +50,21 @@ export class ApiError extends Error {
   }
 }
 
+const CODE_MESSAGES = {
+  UTR_USED: 'This 12-digit UTR has already been used on another order. Please check your UPI transaction history.',
+  TOO_MANY_OPEN_ORDERS: 'You already have 2 open unpaid orders. Please pay or wait for an existing order before placing another.',
+  PAYMENT_PENDING: 'Invoice unlocks after your payment is verified by our store.',
+  PAYMENT_REPORTED: 'Payment already reported. Please contact the store to cancel or get a refund.',
+  CONCURRENT_UPDATE: 'This record was updated by another request. Please retry.',
+  AMOUNT_MISMATCH: 'Received amount does not match the order grand total.',
+  PAYMENT_NOT_VERIFIED: 'Mark the order payment as received before confirming.'
+};
+
 /** A short, human-readable message for toasts and inline errors. */
 export function describeError(err) {
   if (!err) return 'Something went wrong. Please try again.';
   if (err.network) return err.message;
+  if (err.code && CODE_MESSAGES[err.code]) return err.message || CODE_MESSAGES[err.code];
   if (err.violations && err.violations.length > 0) {
     return err.violations
       .slice(0, 3)
