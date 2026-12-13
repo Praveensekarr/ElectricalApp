@@ -1,6 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, ChevronRight, MessageSquare, Download, Clock } from 'lucide-react';
-import { adminListOrders, adminGetOrder, adminUpdateOrder, adminResendWhatsApp, getInvoicePdfUrl, describeError } from '../api';
+import { RefreshCw, ChevronRight, MessageSquare, Download, Clock, CheckCircle2, RotateCcw } from 'lucide-react';
+import {
+  adminListOrders,
+  adminGetOrder,
+  adminUpdateOrder,
+  adminResendWhatsApp,
+  adminDownloadInvoicePdf,
+  describeError
+} from '../api';
 import { fmt, formatInvoiceDate, formatDateTime } from '../utils/format';
 
 const STATUS_STYLES = {
@@ -8,6 +15,13 @@ const STATUS_STYLES = {
   CONFIRMED: 'bg-sky-50 text-sky-800',
   DELIVERED: 'bg-emerald-50 text-emerald-700',
   CANCELLED: 'bg-rose-50 text-rose-700'
+};
+
+const PAYMENT_STYLES = {
+  PENDING: 'bg-slate-100 text-slate-600',
+  PAID: 'bg-emerald-50 text-emerald-700',
+  REFUND_PENDING: 'bg-amber-100 text-amber-800',
+  REFUNDED: 'bg-purple-50 text-purple-700'
 };
 
 const WA_STYLES = {
@@ -21,8 +35,8 @@ const FILTERS = ['', 'PLACED', 'CONFIRMED', 'DELIVERED', 'CANCELLED'];
 const PAGE_SIZE = 15;
 
 /**
- * Store-manager order desk. Confirming an order is what deducts stock on the server; cancelling a confirmed
- * order returns it. The browser only asks - the backend decides whether the change is allowed.
+ * Store-manager order desk. Confirming an order deducts stock on the server; cancelling a confirmed
+ * order returns it. Paid orders move to REFUND_PENDING on cancel and require a refund reference for REFUNDED.
  */
 export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
   const [statusFilter, setStatusFilter] = useState('');
@@ -33,6 +47,10 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
   const [expandedId, setExpandedId] = useState(null);
   const [detail, setDetail] = useState(null);
   const [busyId, setBusyId] = useState(null);
+  const [payPromptId, setPayPromptId] = useState(null);
+  const [receivedAmountInput, setReceivedAmountInput] = useState('');
+  const [refundPromptId, setRefundPromptId] = useState(null);
+  const [refundRefInput, setRefundRefInput] = useState('');
   const requestCounter = useRef(0);
 
   const load = useCallback(async () => {
@@ -40,7 +58,7 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
     setLoading(true);
     try {
       const result = await adminListOrders({ status: statusFilter || undefined, page, size: PAGE_SIZE });
-      if (requestNo !== requestCounter.current) return; // a newer request superseded this one
+      if (requestNo !== requestCounter.current) return;
       setData(result);
       setError('');
     } catch (err) {
@@ -73,11 +91,12 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
   const applyUpdate = async (order, body, successMessage) => {
     setBusyId(order.id);
     try {
-      await adminUpdateOrder(order.id, body);
+      const updated = await adminUpdateOrder(order.id, body);
       addToast(successMessage);
+      setPayPromptId(null);
+      setRefundPromptId(null);
       await load();
-      if (expandedId === order.id) setDetail(await adminGetOrder(order.id));
-      // confirming deducts stock and cancelling a confirmed order returns it
+      if (expandedId === order.id) setDetail(updated);
       if (body.status === 'CONFIRMED' || body.status === 'CANCELLED') onInventoryChanged();
     } catch (err) {
       if (err.status !== 401) addToast(describeError(err), 'error');
@@ -87,14 +106,57 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
   };
 
   const handleConfirmOrder = (order) => {
+    const docNo = order.invoiceNumber || order.orderRef;
     const defaultEta = order.estimatedDeliveryTime || 'Today by 5:00 PM (IST)';
-    const eta = window.prompt(`Confirm order ${order.invoiceNumber}\n\nEstimated Delivery / Ready Time:`, defaultEta);
+    const eta = window.prompt(`Confirm order ${docNo}\n\nEstimated Delivery / Ready Time:`, defaultEta);
     if (eta === null) return;
 
     applyUpdate(
       order,
       { status: 'CONFIRMED', estimatedDeliveryTime: eta.trim() },
-      `Order ${order.invoiceNumber} confirmed — stock deducted & WhatsApp invoice dispatched`
+      `Order ${docNo} confirmed — stock deducted & WhatsApp invoice dispatched`
+    );
+  };
+
+  const openMarkPaid = (order) => {
+    setRefundPromptId(null);
+    setPayPromptId(order.id);
+    setReceivedAmountInput(String(order.grandTotal));
+  };
+
+  const submitMarkPaid = (order) => {
+    const amt = Number(receivedAmountInput);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      addToast('Enter a valid received amount.', 'error');
+      return;
+    }
+    const docNo = order.invoiceNumber || order.orderRef;
+    applyUpdate(
+      order,
+      { paymentStatus: 'PAID', receivedAmount: amt },
+      order.status === 'CANCELLED'
+        ? `Late payment of ₹${fmt(amt)} recorded for ${docNo} — refund due`
+        : `Payment of ₹${fmt(amt)} verified for ${docNo}`
+    );
+  };
+
+  const openMarkRefunded = (order) => {
+    setPayPromptId(null);
+    setRefundPromptId(order.id);
+    setRefundRefInput('');
+  };
+
+  const submitMarkRefunded = (order) => {
+    const ref = refundRefInput.trim();
+    if (!ref) {
+      addToast('Enter the refund reference / UTR.', 'error');
+      return;
+    }
+    const docNo = order.invoiceNumber || order.orderRef;
+    applyUpdate(
+      order,
+      { paymentStatus: 'REFUNDED', refundReference: ref },
+      `Refund recorded for ${docNo} (Ref: ${ref})`
     );
   };
 
@@ -112,16 +174,25 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
     }
   };
 
+  const handleDownloadPdf = async (order) => {
+    try {
+      await adminDownloadInvoicePdf(order.id, order.invoiceNumber || order.orderRef);
+    } catch (err) {
+      if (err.status !== 401) addToast(describeError(err), 'error');
+    }
+  };
+
   const cancelOrder = (order) => {
+    const docNo = order.invoiceNumber || order.orderRef;
     const paid = order.paymentStatus === 'PAID';
     const message = paid
-      ? `Order ${order.invoiceNumber} is marked PAID. Cancelling will reset its payment to PENDING (record the refund separately). Continue?`
-      : `Cancel order ${order.invoiceNumber}?`;
+      ? `Order ${docNo} is PAID (Invoice ${order.invoiceNumber || ''}). Cancelling will restock items (if confirmed), keep the invoice number intact (CA note: a GST credit note may be needed), and mark payment as REFUND_PENDING. Continue?`
+      : `Cancel order ${docNo}?`;
     if (!window.confirm(message)) return;
     applyUpdate(
       order,
-      paid ? { status: 'CANCELLED', paymentStatus: 'PENDING' } : { status: 'CANCELLED' },
-      `Order ${order.invoiceNumber} cancelled`
+      { status: 'CANCELLED' },
+      paid ? `Order ${docNo} cancelled — payment moved to REFUND_PENDING` : `Order ${docNo} cancelled`
     );
   };
 
@@ -177,7 +248,7 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
         <table className="w-full text-left text-xs">
           <thead>
             <tr className="border-b border-slate-200 text-slate-400 uppercase">
-              <th className="pb-2.5">Invoice</th>
+              <th className="pb-2.5">Order / Invoice</th>
               <th className="pb-2.5">Customer</th>
               <th className="pb-2.5">Total ₹</th>
               <th className="pb-2.5">Status</th>
@@ -189,37 +260,59 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
             {orders.map((order) => {
               const busy = busyId === order.id;
               const open = expandedId === order.id;
+              const docLabel = order.invoiceNumber || order.orderRef;
               return (
                 <React.Fragment key={order.id}>
                   <tr className="hover:bg-slate-50">
                     <td className="py-3 pr-2">
                       <button onClick={() => toggleDetail(order)} className="flex items-center gap-1 font-mono font-bold text-slate-900 hover:text-red-600">
                         <ChevronRight className={`w-3 h-3 transition-transform ${open ? 'rotate-90' : ''}`} />
-                        {order.invoiceNumber}
+                        {docLabel}
                       </button>
+                      {order.invoiceNumber && order.orderRef && (
+                        <div className="text-[10px] text-slate-500 font-mono pl-4">{order.orderRef}</div>
+                      )}
                       <div className="text-[10px] text-slate-400 pl-4">{formatDateTime(order.createdAt)}</div>
                     </td>
                     <td className="py-3 pr-2">
                       <div className="font-semibold text-slate-800">{order.buyerName}</div>
                       <div className="text-[10px] text-slate-400 font-mono">{order.buyerPhone}</div>
                     </td>
-                    <td className="py-3 font-black text-slate-900">₹{fmt(order.grandTotal)}</td>
+                    <td className="py-3 font-black text-slate-900">
+                      ₹{fmt(order.grandTotal)}
+                      <div className="text-[9px] font-bold text-slate-500">
+                        {order.paymentMethod === 'CASH_AT_STORE' ? 'CASH / STORE' : 'UPI'}
+                      </div>
+                    </td>
                     <td className="py-3">
                       <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${STATUS_STYLES[order.status] || ''}`}>
                         {order.status}
                       </span>
                     </td>
                     <td className="py-3">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          order.paymentStatus === 'PAID' ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'
-                        }`}
-                      >
-                        {order.paymentStatus}
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${PAYMENT_STYLES[order.paymentStatus] || ''}`}>
+                        {order.paymentStatus === 'REFUND_PENDING' ? 'Refund due' : order.paymentStatus}
                       </span>
+                      {order.paymentStatus === 'PENDING' && order.paymentReportedAt && (
+                        <div className="mt-1">
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[9px] font-bold inline-block">
+                            UTR Reported{order.upiReference ? `: ${order.upiReference}` : ''}
+                          </span>
+                        </div>
+                      )}
+                      {order.paidBy && (
+                        <div className="text-[9px] text-emerald-700 mt-0.5 font-mono">
+                          ₹{fmt(order.paidAmount)} by {order.paidBy} • {formatDateTime(order.paidAt)}
+                        </div>
+                      )}
+                      {order.refundedBy && (
+                        <div className="text-[9px] text-purple-700 mt-0.5 font-mono">
+                          Refunded by {order.refundedBy} ({order.refundReference})
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 text-right space-x-1 whitespace-nowrap">
-                      {order.status === 'PLACED' && (
+                      {(order.status === 'PLACED') && (
                         <button
                           disabled={busy}
                           onClick={() => handleConfirmOrder(order)}
@@ -231,25 +324,32 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                       {order.status === 'CONFIRMED' && (
                         <button
                           disabled={busy}
-                          onClick={() => applyUpdate(order, { status: 'DELIVERED' }, `Order ${order.invoiceNumber} delivered — WhatsApp update dispatched`)}
+                          onClick={() => applyUpdate(order, { status: 'DELIVERED' }, `Order ${docLabel} delivered — WhatsApp update dispatched`)}
                           className="px-2 py-1 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white rounded font-bold text-[10px]"
                         >
                           Delivered
                         </button>
                       )}
-                      {order.status !== 'CANCELLED' && (
+                      {order.paymentStatus === 'PENDING' && (
                         <button
                           disabled={busy}
-                          onClick={() =>
-                            applyUpdate(
-                              order,
-                              { paymentStatus: order.paymentStatus === 'PAID' ? 'PENDING' : 'PAID' },
-                              order.paymentStatus === 'PAID' ? 'Payment reset to pending' : 'Marked as paid'
-                            )
+                          onClick={() => openMarkPaid(order)}
+                          className={
+                            order.status === 'CANCELLED'
+                              ? 'px-2 py-1 bg-amber-600 hover:bg-amber-500 text-white disabled:opacity-50 rounded font-bold text-[10px]'
+                              : 'px-2 py-1 bg-slate-900 hover:bg-slate-800 text-white disabled:opacity-50 rounded font-bold text-[10px]'
                           }
-                          className="px-2 py-1 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded font-bold text-[10px]"
                         >
-                          {order.paymentStatus === 'PAID' ? 'Mark Unpaid' : 'Mark Paid'}
+                          {order.status === 'CANCELLED' ? 'Record late payment (refund due)' : 'Mark Paid'}
+                        </button>
+                      )}
+                      {order.paymentStatus === 'REFUND_PENDING' && (
+                        <button
+                          disabled={busy}
+                          onClick={() => openMarkRefunded(order)}
+                          className="px-2 py-1 bg-purple-600 hover:bg-purple-500 text-white disabled:opacity-50 rounded font-bold text-[10px]"
+                        >
+                          Mark Refunded
                         </button>
                       )}
                       {(order.status === 'PLACED' || order.status === 'CONFIRMED') && (
@@ -264,18 +364,92 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                     </td>
                   </tr>
 
+                  {payPromptId === order.id && (
+                    <tr className="bg-emerald-50/70">
+                      <td colSpan={6} className="px-4 py-2.5">
+                        <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+                          <span className="font-bold text-emerald-950">Received Amount (₹):</span>
+                          <input
+                            type="number"
+                            step="0.01"
+                            value={receivedAmountInput}
+                            onChange={(e) => setReceivedAmountInput(e.target.value)}
+                            className="w-28 py-1 px-2 border border-emerald-300 rounded-lg font-mono bg-white"
+                          />
+                          <button
+                            disabled={busy}
+                            onClick={() => submitMarkPaid(order)}
+                            className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg inline-flex items-center gap-1"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" /> Verify &amp; Mark Paid
+                          </button>
+                          <button
+                            onClick={() => setPayPromptId(null)}
+                            className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+
+                  {refundPromptId === order.id && (
+                    <tr className="bg-purple-50/70">
+                      <td colSpan={6} className="px-4 py-2.5">
+                        <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+                          <span className="font-bold text-purple-950">Refund Reference / UTR:</span>
+                          <input
+                            type="text"
+                            placeholder="Enter bank / UPI refund ref"
+                            value={refundRefInput}
+                            onChange={(e) => setRefundRefInput(e.target.value)}
+                            className="w-56 py-1 px-2 border border-purple-300 rounded-lg font-mono bg-white"
+                          />
+                          <button
+                            disabled={busy}
+                            onClick={() => submitMarkRefunded(order)}
+                            className="px-3 py-1 bg-purple-600 hover:bg-purple-500 text-white font-bold rounded-lg inline-flex items-center gap-1"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" /> Save Refund
+                          </button>
+                          <button
+                            onClick={() => setRefundPromptId(null)}
+                            className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+
                   {open && (
                     <tr className="bg-slate-50">
                       <td colSpan={6} className="px-4 py-3">
                         {!detail ? (
-                          <span className="text-slate-500">Loading invoice…</span>
+                          <span className="text-slate-500">Loading order…</span>
                         ) : (
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-[11px]">
                             <div className="space-y-1">
-                              <div><strong>Invoice date:</strong> {formatInvoiceDate(detail.invoiceDate)}</div>
+                              <div><strong>Order Ref:</strong> <span className="font-mono">{detail.orderRef}</span></div>
+                              <div><strong>Invoice No:</strong> <span className="font-mono">{detail.invoiceNumber || 'Not issued yet'}</span></div>
+                              {detail.invoiceDate && (
+                                <div><strong>Invoice date:</strong> {formatInvoiceDate(detail.invoiceDate)}</div>
+                              )}
                               <div><strong>Address:</strong> {detail.buyer.address}</div>
                               <div><strong>Buyer GSTIN:</strong> <span className="font-mono">{detail.buyer.gstin || 'Unregistered'}</span></div>
+                              <div><strong>Payment Method:</strong> {detail.paymentMethod}</div>
                               <div><strong>Fulfilment:</strong> {detail.fulfillment || '—'}</div>
+                              {detail.upiReference && (
+                                <div><strong>Customer UPI UTR:</strong> <span className="font-mono font-bold text-emerald-700">{detail.upiReference}</span></div>
+                              )}
+                              {detail.paidBy && (
+                                <div><strong>Paid Audit:</strong> ₹{fmt(detail.paidAmount)} by {detail.paidBy} ({formatDateTime(detail.paidAt)})</div>
+                              )}
+                              {detail.refundReference && (
+                                <div><strong>Refund Audit:</strong> {detail.refundReference} by {detail.refundedBy} ({formatDateTime(detail.refundedAt)})</div>
+                              )}
                               {detail.estimatedDeliveryTime && (
                                 <div className="text-amber-700 font-semibold flex items-center gap-1">
                                   <Clock className="w-3 h-3" />
@@ -288,7 +462,7 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                                   {detail.whatsappStatus || 'PENDING'}
                                 </span>
                               </div>
-                              <div className="pt-2 flex items-center gap-2">
+                              <div className="pt-2 flex flex-wrap items-center gap-2">
                                 <button
                                   type="button"
                                   disabled={busy}
@@ -296,17 +470,18 @@ export default function AdminOrdersPanel({ addToast, onInventoryChanged }) {
                                   className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-[10px] flex items-center gap-1 shadow-xs"
                                 >
                                   <MessageSquare className="w-3 h-3" />
-                                  Resend WhatsApp Invoice
+                                  Resend WhatsApp
                                 </button>
-                                <a
-                                  href={getInvoicePdfUrl(detail.id)}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 text-white font-bold text-[10px] flex items-center gap-1 shadow-xs"
+                                <button
+                                  type="button"
+                                  disabled={!detail.invoiceNumber}
+                                  onClick={() => handleDownloadPdf(detail)}
+                                  title={detail.invoiceNumber ? 'Download PDF' : 'Available after payment/confirmation'}
+                                  className="px-2.5 py-1 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-[10px] flex items-center gap-1 shadow-xs"
                                 >
                                   <Download className="w-3 h-3" />
-                                  Download PDF
-                                </a>
+                                  {detail.invoiceNumber ? 'Download PDF' : 'PDF Locked'}
+                                </button>
                               </div>
                               <div className="pt-1 font-mono text-slate-600">
                                 Taxable ₹{fmt(detail.pricing.taxableValue)} •{' '}

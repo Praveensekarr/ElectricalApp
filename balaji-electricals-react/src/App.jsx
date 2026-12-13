@@ -160,6 +160,18 @@ export default function App() {
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
   const [isZoomedQrOpen, setIsZoomedQrOpen] = useState(false);
   const [isSearchModalOpen, setIsSearchModalOpen] = useState(false);
+  const [isMyOrdersOpen, setIsMyOrdersOpen] = useState(false);
+  const [myOrdersData, setMyOrdersData] = useState([]);
+  const [myOrdersLoading, setMyOrdersLoading] = useState(false);
+  const [cancellingOrderId, setCancellingOrderId] = useState(null);
+  const [recentOrders, setRecentOrders] = useState(() => {
+    try {
+      const saved = localStorage.getItem('balaji_recent_orders');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
 
   // --- COUPON & CHECKOUT STATES ---
   const [couponInput, setCouponInput] = useState('');
@@ -170,6 +182,11 @@ export default function App() {
   const [placedOrder, setPlacedOrder] = useState(null);
   const [placing, setPlacing] = useState(false);
   const [placeError, setPlaceError] = useState('');
+  const [placeErrorCode, setPlaceErrorCode] = useState('');
+  const [deepLinkError, setDeepLinkError] = useState('');
+  const [upiRefInput, setUpiRefInput] = useState('');
+  const [reportingPayment, setReportingPayment] = useState(false);
+  const [showQrOverride, setShowQrOverride] = useState(false);
   const requestIdRef = useRef(null);
   const [buyerDetails, setBuyerDetails] = useState({
     name: '',
@@ -177,6 +194,7 @@ export default function App() {
     address: '',
     gstin: '',
     fulfillment: 'Same-Day Site Delivery (Kalangani / Namakkal)',
+    paymentMethod: 'UPI',
     whatsappOptIn: true,
     whatsappPhone: ''
   });
@@ -242,6 +260,48 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('balaji_react_wishlist', JSON.stringify(wishlist));
   }, [wishlist]);
+
+  useEffect(() => {
+    localStorage.setItem('balaji_recent_orders', JSON.stringify(recentOrders));
+  }, [recentOrders]);
+
+  // --- DEEP LINK (?order=<id>&t=<token>) TO TRACK / PAY / CANCEL ORDER ---
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const orderIdParam = params.get('order');
+    const tokenParam = params.get('t');
+    if (!orderIdParam || !tokenParam) return;
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const order = await api.getOrder(orderIdParam, tokenParam);
+        if (cancelled || !order) return;
+        const publicToken = order.publicToken || tokenParam;
+        setRecentOrders((prev) => {
+          const filtered = prev.filter((o) => o.id !== order.id);
+          return [
+            { id: order.id, orderRef: order.orderRef, publicToken, createdAt: order.createdAt },
+            ...filtered
+          ].slice(0, 10);
+        });
+        handleResumeOrder(order);
+      } catch (err) {
+        if (cancelled) return;
+        if (err?.status === 404) {
+          setDeepLinkError('This link is no longer valid');
+        } else {
+          setDeepLinkError(describeError(err));
+        }
+      } finally {
+        window.history.replaceState({}, document.title, `${window.location.pathname}${window.location.hash}`);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // --- KEYBOARD SHORTCUT CTRL+K ---
   useEffect(() => {
@@ -431,10 +491,10 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cartKey, appliedCoupon, quoteGstin]);
 
-  // A new checkout attempt (different basket / coupon / buyer) must not reuse an old idempotency key.
+  // A new checkout attempt (different basket / coupon / buyer / payment method) must not reuse an old idempotency key.
   useEffect(() => {
     requestIdRef.current = null;
-  }, [cartKey, appliedCoupon, buyerDetails.name, buyerDetails.phone, buyerDetails.address, buyerDetails.gstin]);
+  }, [cartKey, appliedCoupon, buyerDetails.name, buyerDetails.phone, buyerDetails.address, buyerDetails.gstin, buyerDetails.paymentMethod]);
 
   const handleApplyCoupon = () => {
     const code = couponInput.trim().toUpperCase();
@@ -536,7 +596,7 @@ export default function App() {
     let msg = `*NEW ORDER - BALAJI ELECTRICALS (NAMAKKAL)*\n`;
     msg += `Address: 7/149, NH-44 Bypass, Kalangani\n`;
     msg += `------------------------------------------\n`;
-    if (placedOrder) msg += `Invoice: ${placedOrder.invoiceNumber}\n`;
+    if (placedOrder) msg += `Order Ref: ${placedOrder.invoiceNumber || placedOrder.orderRef}\n`;
     lines.forEach((line, idx) => {
       msg += `${idx + 1}. *${line.name}*\n   Qty: ${line.qty} x ₹${fmt(line.unitPrice)} = ₹${fmt(line.lineTotal)}\n`;
     });
@@ -610,11 +670,13 @@ export default function App() {
     const address = buyerDetails.address.trim();
     if (!name || !phone || !address) {
       setPlaceError('Please enter customer name, phone number and delivery address to generate the invoice.');
+      setPlaceErrorCode('');
       return;
     }
     if (!requestIdRef.current) requestIdRef.current = newRequestId();
     setPlacing(true);
     setPlaceError('');
+    setPlaceErrorCode('');
     try {
       const order = await api.placeOrder({
         customer: { name, phone, address, gstin: buyerDetails.gstin.trim() || null },
@@ -623,15 +685,25 @@ export default function App() {
         fulfillment: buyerDetails.fulfillment,
         clientRequestId: requestIdRef.current,
         whatsappOptIn: buyerDetails.whatsappOptIn,
-        whatsappPhone: buyerDetails.whatsappPhone ? buyerDetails.whatsappPhone.trim() : null
+        whatsappPhone: buyerDetails.whatsappPhone ? buyerDetails.whatsappPhone.trim() : null,
+        paymentMethod: buyerDetails.paymentMethod
       });
       setPlacedOrder(order);
+      setRecentOrders((prev) => {
+        const filtered = prev.filter((o) => o.id !== order.id);
+        return [{ id: order.id, orderRef: order.orderRef, publicToken: order.publicToken, createdAt: order.createdAt }, ...filtered].slice(0, 10);
+      });
       setCart([]);
       setAppliedCoupon('');
       setCouponInput('');
-      addToast(`Invoice ${order.invoiceNumber} generated — WhatsApp notification dispatched!`);
+      addToast(
+        order.paymentMethod === 'CASH_AT_STORE'
+          ? `Order ${order.orderRef} placed (Pay at Store / Cash).`
+          : `Order ${order.orderRef} placed! Complete UPI payment & enter 12-digit UTR.`
+      );
     } catch (err) {
       setPlaceError(describeError(err));
+      setPlaceErrorCode(err?.code || '');
     } finally {
       setPlacing(false);
     }
@@ -640,10 +712,171 @@ export default function App() {
   const closeInvoiceModal = () => {
     setIsInvoiceModalOpen(false);
     setPlaceError('');
+    setPlaceErrorCode('');
     if (placedOrder) {
       setPlacedOrder(null);
-      setBuyerDetails((prev) => ({ ...prev, name: '', phone: '', address: '', gstin: '' }));
+      setUpiRefInput('');
+      setShowQrOverride(false);
+      setBuyerDetails((prev) => ({
+        ...prev,
+        name: '',
+        phone: '',
+        address: '',
+        gstin: '',
+        paymentMethod: 'UPI'
+      }));
       requestIdRef.current = null;
+    }
+  };
+
+  const openMyOrders = async () => {
+    setIsMyOrdersOpen(true);
+    if (recentOrders.length === 0) {
+      setMyOrdersData([]);
+      return;
+    }
+    setMyOrdersLoading(true);
+    try {
+      const settled = await Promise.allSettled(
+        recentOrders.map((entry) => api.getOrder(entry.id, entry.publicToken))
+      );
+      const loaded = settled
+        .filter((r) => r.status === 'fulfilled' && r.value)
+        .map((r) => r.value);
+      setMyOrdersData(loaded);
+    } finally {
+      setMyOrdersLoading(false);
+    }
+  };
+
+  const handleCustomerCancelOrder = async (order) => {
+    if (!window.confirm(`Cancel open order ${order.orderRef}?`)) return;
+    setCancellingOrderId(order.id);
+    try {
+      const updated = await api.cancelOrder(order.id, order.publicToken);
+      setMyOrdersData((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+      if (placedOrder && placedOrder.id === updated.id) {
+        setPlacedOrder(updated);
+      }
+      setPlaceError('');
+      setPlaceErrorCode('');
+      addToast(`Order ${order.orderRef} cancelled.`);
+    } catch (err) {
+      addToast(describeError(err), 'error');
+    } finally {
+      setCancellingOrderId(null);
+    }
+  };
+
+  const handleResumeOrder = (order) => {
+    setIsMyOrdersOpen(false);
+    setPlaceError('');
+    setPlaceErrorCode('');
+    setUpiRefInput('');
+    setShowQrOverride(false);
+    setPlacedOrder(order);
+    setBuyerDetails((prev) => ({
+      ...prev,
+      name: order.buyer?.name || '',
+      phone: order.buyer?.phone || '',
+      address: order.buyer?.address || '',
+      gstin: order.buyer?.gstin || '',
+      paymentMethod: order.paymentMethod || 'UPI'
+    }));
+    setIsInvoiceModalOpen(true);
+  };
+
+  // Live poll payment status while invoice / QR modal is open; stop once PAID or CANCELLED (or closed)
+  useEffect(() => {
+    if (
+      (!isInvoiceModalOpen && !isZoomedQrOpen) ||
+      !placedOrder ||
+      placedOrder.paymentStatus === 'PAID' ||
+      placedOrder.status === 'CANCELLED'
+    ) {
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    const checkStatus = async () => {
+      try {
+        const res = await api.getOrderPaymentStatus(placedOrder.id, placedOrder.publicToken, controller.signal);
+        if (!active) return;
+        setPlacedOrder((prev) =>
+          prev && prev.id === res.id
+            ? {
+                ...prev,
+                orderRef: res.orderRef || prev.orderRef,
+                invoiceNumber: res.invoiceNumber || prev.invoiceNumber,
+                invoiceDate: res.invoiceDate || prev.invoiceDate,
+                status: res.status,
+                paymentMethod: res.paymentMethod || prev.paymentMethod,
+                paymentStatus: res.paymentStatus,
+                paidAt: res.paidAt,
+                paidAmount: res.paidAmount,
+                paidBy: res.paidBy,
+                upiReference: res.upiReference || prev.upiReference,
+                paymentReportedAt: res.paymentReportedAt || prev.paymentReportedAt,
+                refundReference: res.refundReference || prev.refundReference,
+                refundedBy: res.refundedBy || prev.refundedBy,
+                refundedAt: res.refundedAt || prev.refundedAt
+              }
+            : prev
+        );
+        if (res.paymentStatus === 'PAID') {
+          setShowQrOverride(false);
+          addToast(`Payment verified! Official Invoice ${res.invoiceNumber || res.orderRef} unlocked.`);
+        } else if (res.status === 'CANCELLED') {
+          addToast(`Order ${res.orderRef || placedOrder.orderRef} was cancelled.`, 'error');
+        }
+      } catch {
+        /* ignore transient polling errors */
+      }
+    };
+    const intervalId = setInterval(checkStatus, 4000);
+    return () => {
+      active = false;
+      controller.abort();
+      clearInterval(intervalId);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isInvoiceModalOpen,
+    isZoomedQrOpen,
+    placedOrder && placedOrder.id,
+    placedOrder && placedOrder.paymentStatus,
+    placedOrder && placedOrder.status
+  ]);
+
+  const isValidUtr = /^\d{12}$/.test(upiRefInput);
+
+  const handleUtrChange = (val) => {
+    setUpiRefInput(val.replace(/\D/g, '').slice(0, 12));
+  };
+
+  const handleReportPayment = async (e) => {
+    if (e) e.stopPropagation();
+    if (!placedOrder || reportingPayment || !isValidUtr) return;
+    setReportingPayment(true);
+    try {
+      const res = await api.reportOrderPayment(placedOrder.id, placedOrder.publicToken, upiRefInput);
+      setPlacedOrder((prev) =>
+        prev
+          ? {
+              ...prev,
+              paymentStatus: res.paymentStatus,
+              paidAt: res.paidAt,
+              upiReference: res.upiReference,
+              paymentReportedAt: res.paymentReportedAt
+            }
+          : prev
+      );
+      setShowQrOverride(false);
+      addToast('12-digit UTR submitted! Our team is verifying your payment.');
+    } catch (err) {
+      addToast(describeError(err), 'error');
+    } finally {
+      setReportingPayment(false);
     }
   };
 
@@ -781,9 +1014,13 @@ export default function App() {
     }, 60);
   };
 
-  // UPI URI & QR URL (the invoice number is issued by the server when the invoice is generated)
-  const invoiceNumber = placedOrder ? placedOrder.invoiceNumber : 'DRAFT';
-  const upiUri = `upi://pay?pa=praveenonline17@okicici&pn=Balaji%20Electricals&am=${Number(cartMetrics.grandTotal).toFixed(2)}&cu=INR&tn=Bill%20${encodeURIComponent(invoiceNumber)}`;
+  // Payment / unlock state & UPI URI (invoice number is issued after payment or cash confirmation)
+  const paid = placedOrder?.paymentStatus === 'PAID';
+  const unlocked = paid || placedOrder?.status === 'CONFIRMED';
+  const reported = Boolean(placedOrder?.paymentReportedAt);
+  const displayOrderNum = placedOrder ? (placedOrder.invoiceNumber || placedOrder.orderRef) : 'DRAFT';
+  const upiTxnNote = placedOrder ? placedOrder.orderRef : 'DRAFT';
+  const upiUri = `upi://pay?pa=praveenonline17@okicici&pn=Balaji%20Electricals&am=${Number(cartMetrics.grandTotal).toFixed(2)}&cu=INR&tn=Order%20${encodeURIComponent(upiTxnNote)}`;
   const upiQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
     upiUri
   )}`;
@@ -814,6 +1051,24 @@ export default function App() {
 
       <TopProgressBar active={catalogLoading || placing || bookingLoading || quoteLoading || adminLoading} />
       {initialBooting && <FullScreenLoader />}
+      {!initialBooting && deepLinkError && (
+        <div className="w-full bg-rose-50 border-b border-rose-200 text-rose-900 text-xs font-semibold print:hidden">
+          <div className={`${CONTAINER_CLASS} py-2.5 flex items-center justify-between gap-3`}>
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+              <span>{deepLinkError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDeepLinkError('')}
+              className="p-1 rounded-lg hover:bg-rose-100 text-rose-700"
+              aria-label="Dismiss"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ================= TOP ANNOUNCEMENT & LOCATION BAR ================= */}
       <div className="w-full bg-slate-950 text-slate-300 text-xs py-2 border-b border-slate-800 print:hidden">
@@ -972,6 +1227,21 @@ export default function App() {
             >
               <Calculator className="w-4 h-4 text-amber-600" />
               <span className="hidden xl:inline">Load Calc</span>
+            </button>
+
+            {/* My Recent Orders Button */}
+            <button
+              onClick={openMyOrders}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 transition"
+              title="View, pay or cancel your recent orders"
+            >
+              <Package className="w-4 h-4 text-red-600" />
+              <span className="hidden sm:inline">My Orders</span>
+              {recentOrders.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-red-600 text-white text-[10px] font-black">
+                  {recentOrders.length}
+                </span>
+              )}
             </button>
 
             {/* Slide-Out Cart Button */}
@@ -2604,6 +2874,7 @@ export default function App() {
                     onClick={() => {
                       setIsCartOpen(false);
                       setPlaceError('');
+                      setPlaceErrorCode('');
                       setIsInvoiceModalOpen(true);
                     }}
                     disabled={!quote || quoteLoading}
@@ -2686,6 +2957,34 @@ export default function App() {
                 className="sm:col-span-3 py-2 px-3 border border-slate-300 rounded-xl disabled:bg-slate-100"
               />
               {!placedOrder && (
+                <div className="sm:col-span-3 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setBuyerDetails({ ...buyerDetails, paymentMethod: 'UPI' })}
+                    className={`p-2.5 rounded-xl border text-left transition ${
+                      buyerDetails.paymentMethod === 'UPI'
+                        ? 'border-red-600 bg-red-50/70 text-slate-900 font-bold'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="font-bold">Pay Now via UPI QR</div>
+                    <div className="text-[10px] text-slate-500 font-normal">Instant QR + 12-digit UTR verification</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBuyerDetails({ ...buyerDetails, paymentMethod: 'CASH_AT_STORE' })}
+                    className={`p-2.5 rounded-xl border text-left transition ${
+                      buyerDetails.paymentMethod === 'CASH_AT_STORE'
+                        ? 'border-red-600 bg-red-50/70 text-slate-900 font-bold'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="font-bold">Pay at Store / Cash</div>
+                    <div className="text-[10px] text-slate-500 font-normal">Pay on collection or delivery</div>
+                  </button>
+                </div>
+              )}
+              {!placedOrder && (
                 <div className="sm:col-span-3 bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <label className="flex items-center gap-2 cursor-pointer font-medium text-emerald-900">
                     <input
@@ -2736,12 +3035,29 @@ export default function App() {
                 </div>
 
                 <div className="text-right font-mono">
-                  <span className="px-2 py-0.5 bg-slate-900 text-white font-bold text-[10px] rounded">
-                    TAX INVOICE
+                  <span className={`px-2 py-0.5 font-bold text-[10px] rounded ${
+                    placedOrder?.status === 'CANCELLED'
+                      ? 'bg-rose-700 text-white'
+                      : unlocked
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-amber-100 text-amber-900'
+                  }`}>
+                    {placedOrder?.status === 'CANCELLED'
+                      ? 'CANCELLED'
+                      : unlocked
+                        ? 'TAX INVOICE'
+                        : 'ORDER ESTIMATE'}
                   </span>
-                  <div className="font-bold text-slate-900 mt-1">{invoiceNumber}</div>
+                  <div className="font-bold text-slate-900 mt-1">{displayOrderNum}</div>
+                  {placedOrder && placedOrder.invoiceNumber && placedOrder.orderRef && (
+                    <div className="text-[10px] text-slate-400">Ref: {placedOrder.orderRef}</div>
+                  )}
                   <div className="text-[11px] text-slate-500">
-                    Date: {placedOrder ? formatInvoiceDate(placedOrder.invoiceDate) : new Date().toLocaleDateString('en-IN')}
+                    Date: {placedOrder?.invoiceDate
+                      ? formatInvoiceDate(placedOrder.invoiceDate)
+                      : placedOrder
+                        ? 'Pending verification'
+                        : new Date().toLocaleDateString('en-IN')}
                   </div>
                 </div>
               </div>
@@ -2785,28 +3101,130 @@ export default function App() {
 
               {/* Tax Breakdown & UPI QR */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t-2 border-slate-900 items-center">
-                <div
-                  onClick={() => setIsZoomedQrOpen(true)}
-                  className="flex items-center gap-3 bg-red-50/70 p-3 rounded-xl border border-red-200 cursor-pointer hover:border-red-400 hover:shadow-md transition group select-none"
-                >
-                  <img
-                    src={upiQrUrl}
-                    alt="Balaji Electricals UPI QR"
-                    className="w-24 h-24 rounded-lg border border-slate-300 bg-white p-1 group-hover:scale-105 transition-transform"
-                  />
-                  <div className="space-y-1 text-[11px]">
-                    <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[9px] uppercase">
-                      Scan &amp; Pay via UPI
-                    </span>
-                    <div className="font-bold text-slate-900">BALAJI ELECTRICALS</div>
-                    <div className="font-mono text-slate-700">
-                      praveenonline17@okicici
+                {paid ? (
+                  <div className="flex items-center gap-3 bg-emerald-50 p-3.5 rounded-xl border-2 border-emerald-400 shadow-xs">
+                    <div className="w-14 h-14 rounded-full bg-emerald-600 text-white flex items-center justify-center flex-shrink-0 shadow">
+                      <CheckCircle2 className="w-8 h-8" />
                     </div>
-                    <div className="text-[10px] text-slate-500">
-                      GPay • PhonePe • Paytm
+                    <div className="space-y-0.5 text-[11px]">
+                      <span className="px-2 py-0.5 rounded bg-emerald-700 text-white font-extrabold text-[9px] uppercase tracking-wider inline-block">
+                        Payment Done ✅
+                      </span>
+                      <div className="font-black text-emerald-950 text-xs">
+                        ₹{fmt(cartMetrics.grandTotal)} Paid &amp; Verified
+                      </div>
+                      {placedOrder.upiReference && (
+                        <div className="font-mono text-[10px] text-emerald-800">
+                          UTR: {placedOrder.upiReference}
+                        </div>
+                      )}
+                      <div className="text-[10px] text-emerald-700 font-medium">
+                        Official GST Paid Receipt
+                      </div>
                     </div>
                   </div>
-                </div>
+                ) : (placedOrder?.paymentMethod || buyerDetails.paymentMethod) === 'CASH_AT_STORE' ? (
+                  <div className="flex items-center gap-3 bg-amber-50/80 p-3.5 rounded-xl border border-amber-200">
+                    <div className="w-12 h-12 rounded-full bg-amber-500 text-white flex items-center justify-center flex-shrink-0 font-black text-sm">
+                      ₹
+                    </div>
+                    <div className="space-y-0.5 text-[11px]">
+                      <span className="px-2 py-0.5 rounded bg-amber-600 text-white font-bold text-[9px] uppercase inline-block">
+                        Pay at Store / Cash
+                      </span>
+                      <div className="font-bold text-slate-900">
+                        ₹{fmt(cartMetrics.grandTotal)} Payable on Collection
+                      </div>
+                      <div className="text-[10px] text-slate-600">
+                        {unlocked
+                          ? `Confirmed — Invoice #${placedOrder.invoiceNumber}`
+                          : 'Official GST bill issued when store confirms order.'}
+                      </div>
+                    </div>
+                  </div>
+                ) : placedOrder && reported && !showQrOverride ? (
+                  <div className="flex items-center gap-3 bg-amber-50/80 p-3.5 rounded-xl border border-amber-300">
+                    <div className="w-12 h-12 rounded-full bg-amber-500 text-white flex items-center justify-center flex-shrink-0">
+                      <Clock className="w-6 h-6" />
+                    </div>
+                    <div className="space-y-1 text-[11px] flex-1">
+                      <span className="px-2 py-0.5 rounded bg-amber-600 text-white font-bold text-[9px] uppercase inline-block">
+                        Payment Submitted
+                      </span>
+                      <div className="font-bold text-slate-900">
+                        ₹{fmt(cartMetrics.grandTotal)} • Being Verified by Team
+                      </div>
+                      {placedOrder.upiReference && (
+                        <div className="font-mono text-[10px] text-slate-600">
+                          UTR: {placedOrder.upiReference}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowQrOverride(true)}
+                        className="text-[10px] text-red-600 font-bold hover:underline print:hidden"
+                      >
+                        Show QR again
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    onClick={() => setIsZoomedQrOpen(true)}
+                    className="flex items-start gap-3 bg-red-50/70 p-3 rounded-xl border border-red-200 cursor-pointer hover:border-red-400 hover:shadow-md transition group select-none"
+                  >
+                    <img
+                      src={upiQrUrl}
+                      alt="Balaji Electricals UPI QR"
+                      className="w-24 h-24 rounded-lg border border-slate-300 bg-white p-1 group-hover:scale-105 transition-transform flex-shrink-0"
+                    />
+                    <div className="space-y-1 text-[11px] flex-1">
+                      <span className="px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[9px] uppercase">
+                        Scan &amp; Pay via UPI
+                      </span>
+                      <div className="font-bold text-slate-900">BALAJI ELECTRICALS</div>
+                      <div className="font-mono text-slate-700">
+                        praveenonline17@okicici
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        GPay • PhonePe • Paytm
+                      </div>
+                      {placedOrder && placedOrder.status !== 'CANCELLED' && (
+                        <div className="space-y-1.5 pt-1 print:hidden" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={12}
+                            placeholder="Enter 12-digit UTR *"
+                            value={upiRefInput}
+                            onChange={(e) => handleUtrChange(e.target.value)}
+                            className="w-full py-1 px-2 border border-slate-300 rounded-lg text-[11px] font-mono bg-white focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                          />
+                          <p className="text-[10px] text-slate-500 leading-snug">
+                            Find it in your UPI app under Transaction details &rarr; UPI transaction ID / UTR (12 digits).
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={reportingPayment || !isValidUtr}
+                              onClick={handleReportPayment}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-[10px] shadow-xs"
+                            >
+                              {reportingPayment ? 'Submitting…' : "I've Paid via UPI"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setIsZoomedQrOpen(true)}
+                              className="text-[10px] text-red-600 font-extrabold hover:underline"
+                            >
+                              Zoom QR →
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-1 text-right font-mono">
                   <div className="flex justify-between text-slate-600">
@@ -2847,30 +3265,77 @@ export default function App() {
             </div>
 
             {placeError && (
-              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold print:hidden">
-                {placeError}
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold space-y-2 print:hidden">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{placeError}</span>
+                  {recentOrders.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsInvoiceModalOpen(false);
+                        openMyOrders();
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-bold text-[11px] whitespace-nowrap"
+                    >
+                      Manage Open Orders &rarr;
+                    </button>
+                  )}
+                </div>
+                {recentOrders.length === 0 && placeErrorCode === 'TOO_MANY_OPEN_ORDERS' && (
+                  <p className="text-[11px] font-normal text-rose-700">
+                    Can&apos;t see your orders here? Message the store on WhatsApp with your order reference, or try again in 30 minutes. Unpaid orders cancel automatically.
+                  </p>
+                )}
               </div>
             )}
             {!placedOrder && (
               <p className="text-[11px] text-slate-500 print:hidden">
-                This is a draft. “Generate Official Invoice” saves the order and issues the invoice number; stock is
-                reserved only when the store confirms the order.
+                This is a draft. “Place Order &amp; Proceed to Pay” saves your order and reserves an order reference; the official GST invoice number unlocks once payment is verified (or confirmed for Cash at Store).
               </p>
             )}
 
-            {placedOrder && (
+            {placedOrder && !unlocked && (
+              <div
+                className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-3 text-xs print:hidden ${
+                  placedOrder.status === 'CANCELLED'
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-amber-50 border-amber-200 text-amber-900'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-semibold">
+                  {placedOrder.status === 'CANCELLED' ? (
+                    <AlertTriangle className="w-4 h-4 text-rose-600 flex-shrink-0" />
+                  ) : (
+                    <Clock className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                  )}
+                  <span>
+                    {placedOrder.status === 'CANCELLED'
+                      ? `Order ${placedOrder.orderRef} was cancelled.`
+                      : reported
+                        ? `Payment is being verified by our team. (Order ${placedOrder.orderRef} • UTR: ${placedOrder.upiReference})`
+                        : placedOrder.paymentMethod === 'CASH_AT_STORE'
+                          ? `Order ${placedOrder.orderRef} received. Pay at store / on delivery.`
+                          : `Order ${placedOrder.orderRef} received. Awaiting your UPI payment.`}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {placedOrder && unlocked && (
               <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3 text-xs print:hidden">
                 <div className="flex items-center gap-2 text-emerald-900 font-semibold">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
                   <span>
-                    Order #{placedOrder.invoiceNumber} recorded!{' '}
+                    {paid
+                      ? `Payment verified. Invoice #${placedOrder.invoiceNumber}`
+                      : `Order confirmed! Invoice #${placedOrder.invoiceNumber} (Pay on collection)`}{' '}
                     {placedOrder.whatsappOptIn
-                      ? `Automated WhatsApp updates & GST invoice dispatched to +91 ${placedOrder.whatsappPhone || placedOrder.buyer.phone}.`
-                      : 'WhatsApp updates opted out.'}
+                      ? `• WhatsApp updates sent to +91 ${placedOrder.whatsappPhone || placedOrder.buyer.phone}.`
+                      : ''}
                   </span>
                 </div>
                 <a
-                  href={api.getInvoicePdfUrl(placedOrder.id)}
+                  href={api.getInvoicePdfUrl(placedOrder.id, placedOrder.publicToken)}
                   target="_blank"
                   rel="noreferrer"
                   className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs flex items-center gap-1.5 shadow-xs"
@@ -2888,37 +3353,52 @@ export default function App() {
                   disabled={placing || !quote || quoteLoading}
                   className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 disabled:cursor-not-allowed text-white font-bold text-xs"
                 >
-                  {placing ? 'Generating…' : 'Generate Official Invoice'}
+                  {placing
+                    ? 'Placing Order…'
+                    : buyerDetails.paymentMethod === 'CASH_AT_STORE'
+                      ? 'Place Cash Order'
+                      : 'Place Order & Pay via UPI'}
                 </button>
               )}
-              {placedOrder && (
+              {placedOrder && unlocked ? (
                 <a
-                  href={api.getInvoicePdfUrl(placedOrder.id)}
+                  href={api.getInvoicePdfUrl(placedOrder.id, placedOrder.publicToken)}
                   target="_blank"
                   rel="noreferrer"
                   className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow"
                 >
                   <FileText className="w-4 h-4" /> Download Official GST PDF
                 </a>
-              )}
+              ) : placedOrder ? (
+                <button
+                  type="button"
+                  disabled
+                  className="px-4 py-2.5 rounded-xl bg-slate-200 text-slate-500 font-bold text-xs flex items-center gap-1.5 cursor-not-allowed"
+                >
+                  <FileText className="w-4 h-4" /> Invoice unlocks after payment is verified
+                </button>
+              ) : null}
               <button
                 onClick={() => window.print()}
-                className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center gap-1.5"
+                disabled={!unlocked}
+                title={unlocked ? 'Print / Save PDF Invoice' : 'Unlocks after payment is verified'}
+                className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs flex items-center gap-1.5"
               >
                 <Printer className="w-4 h-4" /> Print / Save PDF Invoice
               </button>
               {placedOrder ? (
                 <a
                   href={`https://wa.me/${STORE_WHATSAPP_NUMBER}?text=${encodeURIComponent(
-                    `Hello Balaji Electricals, I have placed Order #${placedOrder.invoiceNumber} for ₹${fmt(
+                    `Hello Balaji Electricals, I have placed Order ${displayOrderNum} for ₹${fmt(
                       placedOrder.pricing.grandTotal
-                    )}.\nCustomer: ${placedOrder.buyer.name} (${placedOrder.buyer.phone})\nPlease confirm my order and send my official GST tax invoice PDF here!`
+                    )}.\nCustomer: ${placedOrder.buyer.name} (${placedOrder.buyer.phone})\nPlease confirm my order & send updates here!`
                   )}`}
                   target="_blank"
                   rel="noreferrer"
                   className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 shadow"
                 >
-                  <MessageCircle className="w-4 h-4" /> Connect on WhatsApp (Get Updates &amp; Invoice)
+                  <MessageCircle className="w-4 h-4" />{' '}
+                  {unlocked ? 'Connect on WhatsApp (Get Updates & Invoice)' : 'Get Updates on WhatsApp'}
                 </a>
               ) : (
                 <button
@@ -2953,45 +3433,141 @@ export default function App() {
             </button>
 
             {/* Header */}
-            <div className="space-y-1">
-              <span className="px-3 py-1 rounded-full bg-red-50 text-red-700 font-extrabold text-[10px] uppercase tracking-wider border border-red-200 inline-block">
-                Instant UPI Payment
-              </span>
-              <h3 className="text-lg font-black text-slate-900 tracking-tight">
-                BALAJI ELECTRICALS
-              </h3>
-              <p className="text-xs text-slate-500">
-                Scan with any UPI app on your phone
-              </p>
-            </div>
-
-            {/* High-Resolution QR Code */}
-            <div className="p-3 bg-white rounded-2xl border-2 border-slate-200 shadow-inner inline-block">
-              <img
-                src={upiQrZoomedUrl}
-                alt="Balaji Electricals Large UPI QR Code"
-                className="w-64 h-64 mx-auto rounded-xl"
-              />
-            </div>
-
-            {/* Payment Summary */}
-            <div className="space-y-2 bg-slate-50 p-4 rounded-2xl border border-slate-200 text-left">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500 font-medium">Net Payable:</span>
-                <span className="text-lg font-black text-red-600 font-mono">
-                  ₹{fmt(cartMetrics.grandTotal)}
+            {paid ? (
+              <div className="space-y-3 py-4">
+                <div className="w-20 h-20 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto shadow-inner">
+                  <CheckCircle2 className="w-12 h-12" />
+                </div>
+                <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 font-extrabold text-[10px] uppercase tracking-wider inline-block">
+                  Payment Done ✅
                 </span>
+                <h3 className="text-xl font-black text-slate-900 tracking-tight">
+                  Payment Verified!
+                </h3>
+                <p className="text-xs text-slate-600">
+                  ₹{fmt(cartMetrics.grandTotal)} received for Invoice{' '}
+                  <span className="font-mono font-bold">{placedOrder.invoiceNumber || placedOrder.orderRef}</span>.
+                </p>
+                {placedOrder.upiReference && (
+                  <div className="text-xs font-mono bg-emerald-50 border border-emerald-200 rounded-xl py-2 px-3 text-emerald-800">
+                    UPI UTR: {placedOrder.upiReference}
+                  </div>
+                )}
               </div>
-              <div className="flex items-center justify-between text-xs pt-1.5 border-t border-slate-200">
-                <span className="text-slate-500 font-medium">UPI ID:</span>
-                <span className="font-mono font-bold text-slate-800 select-all">
-                  praveenonline17@okicici
+            ) : placedOrder && reported && !showQrOverride ? (
+              <div className="space-y-3 py-3">
+                <div className="w-20 h-20 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto shadow-inner">
+                  <Clock className="w-12 h-12" />
+                </div>
+                <span className="px-3 py-1 rounded-full bg-amber-100 text-amber-800 font-extrabold text-[10px] uppercase tracking-wider inline-block">
+                  Payment Submitted
                 </span>
+                <h3 className="text-lg font-black text-slate-900 tracking-tight">
+                  Verification In Progress
+                </h3>
+                <p className="text-xs text-slate-600">
+                  Our team is verifying your ₹{fmt(cartMetrics.grandTotal)} UPI transfer for{' '}
+                  <span className="font-mono font-bold">{placedOrder.orderRef}</span>.
+                </p>
+                {placedOrder.upiReference && (
+                  <div className="text-xs font-mono bg-slate-50 border border-slate-200 rounded-xl py-2 px-3 text-slate-700">
+                    UTR: {placedOrder.upiReference}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowQrOverride(true)}
+                  className="text-xs text-red-600 font-bold hover:underline"
+                >
+                  Need to scan QR again?
+                </button>
               </div>
-              <div className="text-[10px] text-slate-400 font-medium text-center pt-0.5">
-                Supported: Google Pay • PhonePe • Paytm • BHIM • CRED
-              </div>
-            </div>
+            ) : (
+              <>
+                <div className="space-y-1">
+                  <span className="px-3 py-1 rounded-full bg-red-50 text-red-700 font-extrabold text-[10px] uppercase tracking-wider border border-red-200 inline-block">
+                    Instant UPI Payment
+                  </span>
+                  <h3 className="text-lg font-black text-slate-900 tracking-tight">
+                    BALAJI ELECTRICALS
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Scan with any UPI app on your phone
+                  </p>
+                </div>
+
+                {/* High-Resolution QR Code */}
+                <div className="p-3 bg-white rounded-2xl border-2 border-slate-200 shadow-inner inline-block">
+                  <img
+                    src={upiQrZoomedUrl}
+                    alt="Balaji Electricals Large UPI QR Code"
+                    className="w-64 h-64 mx-auto rounded-xl"
+                  />
+                </div>
+
+                {/* Payment Summary */}
+                <div className="space-y-2 bg-slate-50 p-4 rounded-2xl border border-slate-200 text-left">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-500 font-medium">Net Payable:</span>
+                    <span className="text-lg font-black text-red-600 font-mono">
+                      ₹{fmt(cartMetrics.grandTotal)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs pt-1.5 border-t border-slate-200">
+                    <span className="text-slate-500 font-medium">UPI ID:</span>
+                    <span className="font-mono font-bold text-slate-800 select-all">
+                      praveenonline17@okicici
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 font-medium text-center pt-0.5">
+                    Supported: Google Pay • PhonePe • Paytm • BHIM • CRED
+                  </div>
+                </div>
+
+                {/* Customer Confirmation after UPI Pay */}
+                {placedOrder && placedOrder.status !== 'CANCELLED' ? (
+                  <div className="space-y-2 pt-1">
+                    <div className="text-left">
+                      <label className="text-[11px] font-bold text-slate-700 block mb-1">
+                        12-Digit UPI UTR / Reference No. *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={12}
+                        placeholder="e.g. 412345678901"
+                        value={upiRefInput}
+                        onChange={(e) => handleUtrChange(e.target.value)}
+                        className="w-full py-2 px-3 border border-slate-300 rounded-xl text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                      />
+                      <div className="text-[10px] text-slate-400 mt-1">
+                        {upiRefInput.length}/12 digits entered
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Find it in your UPI app under Transaction details &rarr; UPI transaction ID / UTR (12 digits).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={reportingPayment || !isValidUtr}
+                      onClick={handleReportPayment}
+                      className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-md transition"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>{reportingPayment ? 'Submitting UTR…' : "I've Paid via UPI (Done)"}</span>
+                    </button>
+                  </div>
+                ) : placedOrder ? (
+                  <p className="text-[11px] text-rose-700 bg-rose-50 border border-rose-200 rounded-xl p-2.5 font-medium">
+                    This order has been cancelled.
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl p-2.5 font-medium">
+                    Click <strong>&ldquo;Place Order &amp; Pay via UPI&rdquo;</strong> first to reserve your order reference &amp; submit your 12-digit UTR.
+                  </p>
+                )}
+              </>
+            )}
 
             {/* Close / Back to Invoice Action */}
             <button
@@ -3000,6 +3576,143 @@ export default function App() {
             >
               Close / Back to Invoice
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MY RECENT ORDERS MODAL ================= */}
+      {isMyOrdersOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto print:hidden"
+          onClick={() => setIsMyOrdersOpen(false)}
+        >
+          <div
+            className="bg-white rounded-3xl max-w-lg w-full max-h-[88vh] overflow-y-auto shadow-2xl border border-slate-200 p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-black text-slate-900">My Recent Orders</h3>
+                <p className="text-[11px] text-slate-500">
+                  Complete UPI payment, download GST invoices, or cancel unpaid orders from this device.
+                </p>
+              </div>
+              <button
+                onClick={() => setIsMyOrdersOpen(false)}
+                className="p-1.5 rounded-full bg-slate-100 hover:bg-slate-200"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {myOrdersLoading ? (
+              <div className="py-10 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
+                <RefreshCw className="w-5 h-5 animate-spin text-red-600" />
+                <span>Checking live order statuses…</span>
+              </div>
+            ) : myOrdersData.length === 0 ? (
+              <div className="py-10 text-center text-xs text-slate-500 space-y-2">
+                <Package className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="font-semibold text-slate-700">No recent orders found on this browser.</p>
+                <p className="text-[11px]">
+                  If you placed an order on another device, contact store desk at 94421 90934 to cancel or check status.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {myOrdersData.map((ord) => {
+                  const isPaid = ord.paymentStatus === 'PAID';
+                  const isUnlocked = isPaid || ord.status === 'CONFIRMED';
+                  const canCancel = ord.status === 'PLACED' && ord.paymentStatus === 'PENDING' && !ord.paymentReportedAt;
+                  const paymentReportedPending =
+                    ord.status === 'PLACED' && ord.paymentStatus === 'PENDING' && Boolean(ord.paymentReportedAt);
+                  return (
+                    <div key={ord.id} className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-mono font-black text-slate-900">
+                            {ord.invoiceNumber || ord.orderRef}
+                          </div>
+                          {ord.invoiceNumber && (
+                            <div className="text-[10px] font-mono text-slate-500">Ref: {ord.orderRef}</div>
+                          )}
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {ord.paymentMethod === 'CASH_AT_STORE' ? 'Pay at Store / Cash' : 'UPI'} •{' '}
+                            {ord.pricing?.lines?.length || 0} item(s)
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="font-black text-slate-900">₹{fmt(ord.pricing?.grandTotal)}</div>
+                          <div className="flex items-center justify-end gap-1 mt-1">
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                              ord.status === 'CANCELLED'
+                                ? 'bg-rose-100 text-rose-700'
+                                : ord.status === 'CONFIRMED' || ord.status === 'DELIVERED'
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : 'bg-amber-100 text-amber-800'
+                            }`}>
+                              {ord.status}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold ${
+                              isPaid ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-700'
+                            }`}>
+                              {ord.paymentStatus}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleResumeOrder(ord)}
+                          className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px]"
+                        >
+                          {canCancel && ord.paymentMethod === 'UPI' && !ord.paymentReportedAt
+                            ? 'Pay via UPI / Enter UTR'
+                            : 'View Order'}
+                        </button>
+                        {isUnlocked && (
+                          <a
+                            href={api.getInvoicePdfUrl(ord.id, ord.publicToken)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] inline-flex items-center gap-1"
+                          >
+                            <FileText className="w-3.5 h-3.5" /> GST Invoice PDF
+                          </a>
+                        )}
+                        {canCancel ? (
+                          <button
+                            type="button"
+                            disabled={cancellingOrderId === ord.id}
+                            onClick={() => handleCustomerCancelOrder(ord)}
+                            className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] ml-auto"
+                          >
+                            {cancellingOrderId === ord.id ? 'Cancelling…' : 'Cancel Order'}
+                          </button>
+                        ) : paymentReportedPending ? (
+                          <span className="text-[11px] font-semibold text-amber-800 ml-auto inline-flex items-center gap-1.5">
+                            <span>Payment under verification.</span>
+                            <a
+                              href={`https://wa.me/${STORE_WHATSAPP_NUMBER}?text=${encodeURIComponent(
+                                `Hello Balaji Electricals, I need help regarding order ${ord.orderRef} (UTR ${ord.upiReference || 'reported'}).`
+                              )}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="underline font-bold text-emerald-700 hover:text-emerald-800"
+                            >
+                              Contact store
+                            </a>
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
